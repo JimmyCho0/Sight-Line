@@ -1,0 +1,42 @@
+{
+  "object_type": "person",
+  "target_part": "cap",
+  "intent": "locate_cap",
+  "audio_response": "No cap detected. Please ensure the subject is wearing a cap.",
+  "object_id": "a1b2c3d4-e5f6-7890-abcd-1234567890ab",
+  "frame_index": 2,
+  "tracking_status": "uncertain",
+  "target_visibility": "hidden",
+  "object_visibility": "full",
+  "scale_change": "same",
+  "view_change": "frontal",
+  "occlusion_level": 0.0,
+  "framing_quality": "good",
+  "camera_adjustment": "null",
+  "reacquire_suggestion": "The subject is not wearing a cap. Please provide an object with a cap.",
+  "context_bounding_boxes": [
+    {
+      "label": "person",
+      "box": {
+        "x": 265,
+        "y": 80,
+        "width": 750,
+        "height": 640
+      },
+      "confidence": 0.98
+    }
+  ],
+  "landmarks": [],
+  "object_bounding_box": {
+    "x": 265,
+    "y": 80,
+    "width": 750,
+    "height": 640
+  },
+  "object_box_confidence": 0.98,
+  "target_bounding_box": null,
+  "target_box_confidence": 0.0,
+  "confidence": 0.0,
+  "safety_flag": "safe",
+  "error": "Target part 'cap' not found in frame."
+}

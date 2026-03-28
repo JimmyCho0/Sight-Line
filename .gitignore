@@ -1,0 +1,79 @@
+# =============================================================================
+# SJ_HACK_1 — root Git ignore (monorepo: frontend + backend)
+# Keep secrets, local env, PRDs, and generated data out of GitHub.
+# =============================================================================
+
+# --- Environment & secrets (never commit real keys) ---
+.env
+.env.*
+!.env.example
+!**/.env.example
+!.env.sample
+!**/.env.sample
+*.pem
+*.key
+secrets/
+*.secret
+
+# --- Product / PRD & internal specs (local-only) ---
+prd.txt
+Archetexture.prd
+archetexture.prd
+*.prd
+
+# --- Python (backend) ---
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+*.so
+.venv/
+venv/
+ENV/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+.eggs/
+dist/
+build/
+pip-log.txt
+pip-delete-this-directory.txt
+
+# --- Node / Next.js (frontend) ---
+node_modules/
+.next/
+out/
+build/
+.turbo/
+.vercel/
+coverage/
+*.tsbuildinfo
+next-env.d.ts
+
+# --- Local DB & uploads under backend/data/ ---
+# (See backend/data/.gitignore — ignores DB blobs and learning_images; only .gitignore may be tracked.)
+
+# --- Logs & debug ---
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+# --- OS & editors ---
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.swp
+*.swo
+*~
+.idea/
+*.sublime-*
+
+# --- Optional local tooling (uncomment if needed) ---
+# .vscode/
+# !.vscode/extensions.json
+# *.local
