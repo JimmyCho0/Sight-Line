@@ -5,33 +5,31 @@ export const LOW_CONFIDENCE = 0.3;
 export const COMPLETION_MIN_CONFIDENCE = 0.45;
 
 // Tracking
-export const TRACKING_LOSS_TIMEOUT_MS = 1200;
-export const TRACKING_LOW_SCORE_THRESHOLD = 0.45;
-/** Minimum match score to move the box; below this we keep last frame (reduces jumps to body/background). */
-export const TRACKING_ACCEPT_SCORE = 0.5;
-/** Only blend template drift when match is confident (occlusion often lowers score). */
-export const TRACKING_DRIFT_MIN_SCORE = 0.55;
-/** Search ROI: macro object (whole item) — slightly larger. */
-export const TRACKING_SEARCH_MARGIN_FRAC_MACRO = 0.3;
-export const TRACKING_SEARCH_MIN_MARGIN_MACRO = 56;
-/** Search ROI: target part — tighter so the matcher cannot wander across the frame. */
-export const TRACKING_SEARCH_MARGIN_FRAC_TARGET = 0.22;
-export const TRACKING_SEARCH_MIN_MARGIN_TARGET = 40;
+export const TRACKING_LOSS_TIMEOUT_MS = 1500;
+export const TRACKING_LOW_SCORE_THRESHOLD = 0.40;
+/** Minimum match score to move the box; below this we keep last frame. */
+export const TRACKING_ACCEPT_SCORE = 0.45;
+/** Search ROI: macro object (whole item). */
+export const TRACKING_SEARCH_MARGIN_FRAC_MACRO = 0.2;
+export const TRACKING_SEARCH_MIN_MARGIN_MACRO = 32;
+/** Search ROI: target part. */
+export const TRACKING_SEARCH_MARGIN_FRAC_TARGET = 0.25;
+export const TRACKING_SEARCH_MIN_MARGIN_TARGET = 24;
 /** When label suggests cap/lid, limit target search to top fraction of the anchor box. */
-export const TRACKING_PART_PRIOR_TOP_FRAC = 0.48;
+export const TRACKING_PART_PRIOR_TOP_FRAC = 0.55; // Increased from 0.48 for more coverage
 /** If scan returns target almost as large as object, re-init cap template from top of macro (client fallback). */
-export const TRACKING_OVERSIZED_TARGET_AREA_RATIO = 0.72;
-export const TRACKING_FALLBACK_CAP_TEMPLATE_FRAC = 0.38;
+export const TRACKING_OVERSIZED_TARGET_AREA_RATIO = 0.65; // Lowered from 0.72
+export const TRACKING_FALLBACK_CAP_TEMPLATE_FRAC = 0.42; // Increased from 0.38
 /** Frames below accept score before widening search (detached part). */
-export const TRACKING_RECOVERY_ENTER_STREAK = 10;
+export const TRACKING_RECOVERY_ENTER_STREAK = 6; // Lowered from 10 for faster recovery
 /** Good frames to exit recovery mode. */
-export const TRACKING_RECOVERY_EXIT_STREAK = 2;
+export const TRACKING_RECOVERY_EXIT_STREAK = 3; // Increased from 2 for more stability
 /** Slightly stricter match threshold while in recovery (reduce false locks). */
-export const TRACKING_RECOVERY_ACCEPT_SCORE = 0.52;
+export const TRACKING_RECOVERY_ACCEPT_SCORE = 0.48; // Lowered from 0.52
 /** Min time in recovery before silent vision re-localize may run. */
-export const TRACKING_RELOCALIZE_AFTER_MS = 2200;
+export const TRACKING_RELOCALIZE_AFTER_MS = 1500; // Lowered from 2200 for faster recovery
 /** Cooldown between re-localize API calls. */
-export const TRACKING_RELOCALIZE_COOLDOWN_MS = 4500;
+export const TRACKING_RELOCALIZE_COOLDOWN_MS = 3000; // Lowered from 4500
 
 /** Auto task-completion check interval while tracking. */
 export const AUTO_COMPLETE_CHECK_INTERVAL_MS = 10_000;

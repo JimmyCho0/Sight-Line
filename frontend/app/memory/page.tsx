@@ -58,6 +58,16 @@ function clampKgNodePos(x: number, y: number, nodeR: number): { x: number; y: nu
   };
 }
 
+/** Physics constants for the force-directed simulation. */
+const PHYS = {
+  repulsion: 6000,   // Coulomb-style push between all node pairs
+  springK: 0.012,    // Hooke spring stiffness along edges
+  restLen: 180,      // Natural spring length (px in viewBox space)
+  centerK: 0.004,    // Gentle gravity pulling every node toward canvas centre
+  damping: 0.78,     // Velocity decay per tick (0–1; lower = more friction)
+  stopThresh: 0.15,  // Stop the loop when max velocity drops below this
+};
+
 /** Palette inspired by diagram-style KG nodes (purple / yellow / gray / teal …). */
 const KG_NODE_FILLS = ['#b8a0e8', '#f5d98a', '#c8c8c8', '#6ec9c9', '#f0b080', '#a8d0ec', '#c9e89a'];
 
@@ -74,15 +84,21 @@ function kgNodeTypeLabel(m: MemoryRecord): string {
   return u.toUpperCase();
 }
 
+/** Short label shown inside the node below the type (replaces the useless UUID shortId). */
+function kgNodeSubLabel(m: MemoryRecord): string {
+  const t = (m.target_part || '').trim();
+  return t.length > 16 ? `${t.slice(0, 14)}…` : t;
+}
+
 function kgNodeMetaLine(m: MemoryRecord): string {
   const hint = (m.overlay_hint || '').trim();
-  if (hint) return hint.length > 42 ? `${hint.slice(0, 40)}…` : hint;
+  if (hint) return hint.length > 30 ? `${hint.slice(0, 28)}…` : hint;
   const q = (m.question || '').trim();
-  return q.length > 48 ? `${q.slice(0, 46)}…` : q;
+  return q.length > 34 ? `${q.slice(0, 32)}…` : q;
 }
 
 function kgNodeRadius(degree: number): number {
-  return 26 + Math.min(6, degree * 1.2);
+  return 30 + Math.min(8, degree * 1.5);
 }
 
 function clientToWorld(
@@ -181,7 +197,7 @@ function linkReason(a: MemoryRecord, b: MemoryRecord): 'same_object' | 'similar_
 }
 
 function edgeRelLabel(rel: 'same_object' | 'similar_question'): string {
-  return rel === 'same_object' ? 'SAME OBJECT TYPE' : 'SIMILAR QUESTION';
+  return rel === 'same_object' ? 'SAME TYPE' : 'SIMILAR';
 }
 
 export default function MemoryPage() {
@@ -225,6 +241,10 @@ export default function MemoryPage() {
     node0: { x: number; y: number };
     moved: boolean;
   } | null>(null);
+  /** Physics simulation refs — all read/written inside rAF, never trigger re-renders directly. */
+  const nodeVelRef = useRef<Record<string, { vx: number; vy: number }>>({});
+  const pinnedRef = useRef<Set<string>>(new Set());
+  const physicsRafRef = useRef<number | null>(null);
 
   const refreshList = useCallback(async () => {
     try {
@@ -346,13 +366,31 @@ export default function MemoryPage() {
     return { pos, edges, degree };
   }, [memories]);
 
+  /** Stable snapshots so the physics rAF loop can read them without stale-closure issues. */
+  const layoutRef = useRef(layout);
+  const memoriesRef = useRef(memories);
+  layoutRef.current = layout;
+  memoriesRef.current = memories;
+
   const memoryKey = useMemo(() => memories.map((m) => m.id).join('|'), [memories]);
 
   useEffect(() => {
+    // Stop any running physics while we re-seed positions for new/removed nodes.
+    if (physicsRafRef.current != null) {
+      cancelAnimationFrame(physicsRafRef.current);
+      physicsRafRef.current = null;
+    }
     setNodePos((prev) => {
       const next: Record<string, { x: number; y: number }> = {};
       memories.forEach((m, i) => {
         next[m.id] = prev[m.id] ?? { x: layout.pos[i].x, y: layout.pos[i].y };
+        // Give brand-new nodes a small random kick so the simulation starts visibly.
+        if (!nodeVelRef.current[m.id]) {
+          nodeVelRef.current[m.id] = {
+            vx: (Math.random() - 0.5) * 8,
+            vy: (Math.random() - 0.5) * 8,
+          };
+        }
       });
       return next;
     });
@@ -394,11 +432,103 @@ export default function MemoryPage() {
     return () => svg.removeEventListener('wheel', onWheelNative);
   }, [memories.length]);
 
+  /**
+   * Kick off the force-directed physics simulation.
+   * Stable (empty deps) — reads everything via refs so it never goes stale.
+   * Safe to call multiple times; exits early if already ticking.
+   */
+  const runPhysics = useCallback(() => {
+    if (physicsRafRef.current != null) return; // already ticking
+
+    const tick = () => {
+      const pos = nodePosRef.current;
+      const vel = nodeVelRef.current;
+      const pinned = pinnedRef.current;
+      const mems = memoriesRef.current;
+      const lay = layoutRef.current;
+      const n = mems.length;
+      if (n === 0) { physicsRafRef.current = null; return; }
+
+      for (const m of mems) {
+        if (!vel[m.id]) vel[m.id] = { vx: 0, vy: 0 };
+      }
+
+      const fx: Record<string, number> = {};
+      const fy: Record<string, number> = {};
+      for (const m of mems) { fx[m.id] = 0; fy[m.id] = 0; }
+
+      // Gentle gravity toward canvas centre.
+      const cx = VB.w / 2;
+      const cy = VB.h / 2;
+      for (const m of mems) {
+        if (!pos[m.id]) continue;
+        fx[m.id] += (cx - pos[m.id].x) * PHYS.centerK;
+        fy[m.id] += (cy - pos[m.id].y) * PHYS.centerK;
+      }
+
+      // Coulomb-style repulsion between every node pair.
+      for (let a = 0; a < n; a++) {
+        for (let b = a + 1; b < n; b++) {
+          const ia = mems[a].id; const ib = mems[b].id;
+          if (!pos[ia] || !pos[ib]) continue;
+          const dx = pos[ib].x - pos[ia].x;
+          const dy = pos[ib].y - pos[ia].y;
+          const dist = Math.hypot(dx, dy) || 1;
+          const f = PHYS.repulsion / (dist * dist);
+          const ux = dx / dist; const uy = dy / dist;
+          fx[ia] -= ux * f; fy[ia] -= uy * f;
+          fx[ib] += ux * f; fy[ib] += uy * f;
+        }
+      }
+
+      // Hooke's law spring along each edge.
+      for (const edge of lay.edges) {
+        const ia = mems[edge.i]?.id;
+        const ib = mems[edge.j]?.id;
+        if (!ia || !ib || !pos[ia] || !pos[ib]) continue;
+        const dx = pos[ib].x - pos[ia].x;
+        const dy = pos[ib].y - pos[ia].y;
+        const dist = Math.hypot(dx, dy) || 1;
+        const f = PHYS.springK * (dist - PHYS.restLen);
+        const ux = dx / dist; const uy = dy / dist;
+        fx[ia] += ux * f; fy[ia] += uy * f;
+        fx[ib] -= ux * f; fy[ib] -= uy * f;
+      }
+
+      // Integrate velocities + positions.
+      let maxV = 0;
+      const next: Record<string, { x: number; y: number }> = { ...pos };
+      for (const m of mems) {
+        const id = m.id;
+        if (pinned.has(id) || !pos[id]) { vel[id] = { vx: 0, vy: 0 }; continue; }
+        const v = vel[id] ?? { vx: 0, vy: 0 };
+        const nvx = (v.vx + fx[id]) * PHYS.damping;
+        const nvy = (v.vy + fy[id]) * PHYS.damping;
+        maxV = Math.max(maxV, Math.abs(nvx), Math.abs(nvy));
+        vel[id] = { vx: nvx, vy: nvy };
+        const idx = mems.findIndex((mm) => mm.id === id);
+        const deg = idx >= 0 ? lay.degree[idx] ?? 0 : 0;
+        next[id] = clampKgNodePos(pos[id].x + nvx, pos[id].y + nvy, kgNodeRadius(deg));
+      }
+
+      setNodePos(next);
+      physicsRafRef.current = maxV > PHYS.stopThresh ? requestAnimationFrame(tick) : null;
+    };
+
+    physicsRafRef.current = requestAnimationFrame(tick);
+  }, []); // stable — reads all dynamic data through refs
+
   const resetKnowledgeGraphLayout = useCallback(() => {
+    // Stop both the easing animation and any live physics.
     if (layoutAnimRef.current != null) {
       cancelAnimationFrame(layoutAnimRef.current);
       layoutAnimRef.current = null;
     }
+    if (physicsRafRef.current != null) {
+      cancelAnimationFrame(physicsRafRef.current);
+      physicsRafRef.current = null;
+    }
+    nodeVelRef.current = {};
     const startSnapshot = { ...nodePosRef.current };
     const target: Record<string, { x: number; y: number }> = {};
     memories.forEach((m, i) => {
@@ -430,10 +560,19 @@ export default function MemoryPage() {
         layoutAnimRef.current = requestAnimationFrame(tick);
       } else {
         layoutAnimRef.current = null;
+        // Hand off to physics once the easing is done.
+        runPhysics();
       }
     };
     layoutAnimRef.current = requestAnimationFrame(tick);
-  }, [memories, layout.pos, layout.degree]);
+  }, [memories, layout.pos, layout.degree, runPhysics]);
+
+  // Start physics after positions have been committed to state.
+  useEffect(() => {
+    if (memories.length > 0) runPhysics();
+    // runPhysics is stable (empty-deps useCallback) so this is safe.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [memoryKey]);
 
   const resetGraphView = useCallback(() => {
     setView({ zoom: 1, panX: 0, panY: 0 });
@@ -467,6 +606,8 @@ export default function MemoryPage() {
       node0: { ...pos },
       moved: false,
     };
+    // Pin this node so physics doesn't fight the user while dragging.
+    pinnedRef.current.add(m.id);
     try {
       svg.setPointerCapture(e.pointerId);
     } catch {
@@ -538,6 +679,10 @@ export default function MemoryPage() {
     const moved = d.moved;
     const id = d.id;
     dragRef.current = null;
+    // Unpin the node and let physics resume.
+    pinnedRef.current.delete(id);
+    nodeVelRef.current[id] = { vx: 0, vy: 0 };
+    runPhysics();
     try {
       svgRef.current?.releasePointerCapture(e.pointerId);
     } catch {
@@ -550,6 +695,12 @@ export default function MemoryPage() {
   };
 
   const handleSvgPointerCancel = (e: React.PointerEvent) => {
+    // Unpin any dragged node on cancel too.
+    if (dragRef.current) {
+      pinnedRef.current.delete(dragRef.current.id);
+      nodeVelRef.current[dragRef.current.id] = { vx: 0, vy: 0 };
+      runPhysics();
+    }
     panRef.current = null;
     setPanning(false);
     dragRef.current = null;
@@ -646,29 +797,47 @@ export default function MemoryPage() {
               onPointerCancel={handleSvgPointerCancel}
             >
               <defs>
-                <marker
-                  id={`${graphId}-arrow`}
-                  viewBox="0 0 10 10"
-                  refX={9}
-                  refY={5}
-                  markerWidth={7}
-                  markerHeight={7}
-                  orient="auto"
-                  markerUnits="userSpaceOnUse"
-                >
-                  <path d="M 0 0 L 10 5 L 0 10 z" fill="#1a1a1a" />
+                {/* Coloured arrow markers per edge type */}
+                <marker id={`${graphId}-arrow-same`} viewBox="0 0 10 10" refX={9} refY={5}
+                  markerWidth={7} markerHeight={7} orient="auto" markerUnits="userSpaceOnUse">
+                  <path d="M 0 0 L 10 5 L 0 10 z" fill="#a78bfa" />
                 </marker>
+                <marker id={`${graphId}-arrow-sim`} viewBox="0 0 10 10" refX={9} refY={5}
+                  markerWidth={7} markerHeight={7} orient="auto" markerUnits="userSpaceOnUse">
+                  <path d="M 0 0 L 10 5 L 0 10 z" fill="#34d399" />
+                </marker>
+                {/* Bloom / glow filter for nodes */}
+                <filter id={`${graphId}-glow`} x="-60%" y="-60%" width="220%" height="220%">
+                  <feGaussianBlur in="SourceGraphic" stdDeviation="6" result="blur" />
+                  <feMerge>
+                    <feMergeNode in="blur" />
+                    <feMergeNode in="SourceGraphic" />
+                  </feMerge>
+                </filter>
+                {/* Subtle dot grid */}
+                <pattern id={`${graphId}-dots`} width="32" height="32" patternUnits="userSpaceOnUse">
+                  <circle cx="16" cy="16" r="1.1" fill="rgba(255,255,255,0.06)" />
+                </pattern>
               </defs>
+              {/* Dark SVG backdrop (outside transform so it never pans) */}
+              <rect width={VB.w} height={VB.h} fill="#0d1117" rx={10} />
               <g transform={`translate(${view.panX} ${view.panY}) scale(${view.zoom})`}>
+                {/* Clickable pan layer */}
                 <rect
                   className="memory-graph-pan-layer"
                   width={VB.w}
                   height={VB.h}
-                  fill="#f7f8fa"
-                  stroke="#dadce0"
-                  strokeWidth={1}
+                  fill="transparent"
                   rx={10}
                   onPointerDown={handlePanPointerDown}
+                />
+                {/* Dot-grid overlay */}
+                <rect
+                  width={VB.w}
+                  height={VB.h}
+                  fill={`url(#${graphId}-dots)`}
+                  rx={10}
+                  style={{ pointerEvents: 'none' }}
                 />
                 {layout.edges.map((e) => {
                   const pa = posFor(e.i);
@@ -677,15 +846,30 @@ export default function MemoryPage() {
                   const r2 = kgNodeRadius(layout.degree[e.j] ?? 0);
                   const bendSign = (e.i + e.j) % 2 === 0 ? 1 : -1;
                   const se = flowyEdge(pa.x, pa.y, r1, pb.x, pb.y, r2, bendSign);
+                  const edgeColor = e.rel === 'same_object' ? '#a78bfa' : '#34d399';
+                  const arrowId = e.rel === 'same_object'
+                    ? `${graphId}-arrow-same`
+                    : `${graphId}-arrow-sim`;
                   return (
                     <g key={`e-${e.i}-${e.j}`}>
+                      {/* Soft glow halo behind the edge */}
                       <path
                         d={se.d}
                         fill="none"
-                        stroke="#1a1a1a"
-                        strokeWidth={1.25}
+                        stroke={edgeColor}
+                        strokeWidth={4}
                         strokeLinecap="round"
-                        markerEnd={`url(#${graphId}-arrow)`}
+                        strokeOpacity={0.18}
+                        style={{ pointerEvents: 'none' }}
+                      />
+                      <path
+                        d={se.d}
+                        fill="none"
+                        stroke={edgeColor}
+                        strokeWidth={1.5}
+                        strokeLinecap="round"
+                        strokeOpacity={0.75}
+                        markerEnd={`url(#${arrowId})`}
                         className="memory-graph-edge"
                       />
                       <text
@@ -693,8 +877,9 @@ export default function MemoryPage() {
                         y={se.ly}
                         textAnchor="middle"
                         dominantBaseline="middle"
-                        fill="#1a1a1a"
-                        fontSize={8.5}
+                        fill={edgeColor}
+                        fillOpacity={0.9}
+                        fontSize={8}
                         fontWeight={700}
                         letterSpacing="0.06em"
                         className="memory-graph-edge-label"
@@ -711,7 +896,9 @@ export default function MemoryPage() {
                   const r = kgNodeRadius(deg);
                   const selected = selectedMemory?.id === m.id;
                   const fill = kgNodeFill(m);
-                  const shortId = m.id.length > 10 ? `${m.id.slice(0, 8)}…` : m.id;
+                  const subLabel = kgNodeSubLabel(m);
+                  const meta = kgNodeMetaLine(m);
+                  const TS = { fontFamily: 'Inter, system-ui, sans-serif', pointerEvents: 'none' as const };
                   return (
                     <g
                       key={m.id}
@@ -719,53 +906,79 @@ export default function MemoryPage() {
                       style={{ cursor: 'grab' }}
                       onPointerDown={(ev) => handleNodePointerDown(ev, m, i)}
                     >
+                      {/* Outer halo — soft bloom */}
+                      <circle
+                        cx={p.x}
+                        cy={p.y}
+                        r={r + 9}
+                        fill={fill}
+                        fillOpacity={selected ? 0.26 : 0.11}
+                        style={{ pointerEvents: 'none' }}
+                      />
                       <circle
                         cx={p.x}
                         cy={p.y}
                         r={r}
                         fill={fill}
-                        stroke={selected ? '#0a0a0a' : '#1a1a1a'}
-                        strokeWidth={selected ? 2.6 : 1.75}
+                        stroke={selected ? '#ffffff' : 'rgba(255,255,255,0.5)'}
+                        strokeWidth={selected ? 2.8 : 1.6}
                         className="memory-node-core"
+                        filter={`url(#${graphId}-glow)`}
                       />
                       <title>
                         {m.question} — {m.object_type} / {m.target_part}
                       </title>
+                      {/* ── type label (main) with dark outline for contrast ── */}
                       <text
                         x={p.x}
-                        y={p.y - 3}
+                        y={subLabel ? p.y - 6 : p.y}
                         textAnchor="middle"
                         dominantBaseline="middle"
-                        fill="#111"
-                        fontSize={9.5}
+                        fill="#ffffff"
+                        fontSize={10}
                         fontWeight={800}
-                        style={{ fontFamily: 'Inter, system-ui, sans-serif', pointerEvents: 'none' }}
+                        stroke="rgba(0,0,0,0.6)"
+                        strokeWidth={3}
+                        strokeLinejoin="round"
+                        style={{ ...TS, paintOrder: 'stroke fill' }}
                       >
                         {kgNodeTypeLabel(m)}
                       </text>
-                      <text
-                        x={p.x}
-                        y={p.y + 9}
-                        textAnchor="middle"
-                        dominantBaseline="middle"
-                        fill="#333"
-                        fontSize={7.5}
-                        fontWeight={600}
-                        style={{ fontFamily: 'Inter, system-ui, sans-serif', pointerEvents: 'none' }}
-                      >
-                        {shortId}
-                      </text>
-                      <text
-                        x={p.x}
-                        y={p.y + r + 14}
-                        textAnchor="middle"
-                        fill="#555"
-                        fontSize={8}
-                        fontWeight={500}
-                        style={{ fontFamily: 'Inter, system-ui, sans-serif', pointerEvents: 'none' }}
-                      >
-                        {kgNodeMetaLine(m)}
-                      </text>
+                      {/* ── target_part sub-label ── */}
+                      {subLabel && (
+                        <text
+                          x={p.x}
+                          y={p.y + 9}
+                          textAnchor="middle"
+                          dominantBaseline="middle"
+                          fill="rgba(255,255,255,0.82)"
+                          fontSize={8.5}
+                          fontWeight={600}
+                          stroke="rgba(0,0,0,0.5)"
+                          strokeWidth={2.5}
+                          strokeLinejoin="round"
+                          style={{ ...TS, paintOrder: 'stroke fill' }}
+                        >
+                          {subLabel}
+                        </text>
+                      )}
+                      {/* ── question / hint caption below the node ── */}
+                      {meta && (
+                        <text
+                          x={p.x}
+                          y={p.y + r + 14}
+                          textAnchor="middle"
+                          fill="rgba(255,255,255,0.55)"
+                          fontSize={8.5}
+                          fontWeight={500}
+                          stroke="rgba(0,0,0,0.45)"
+                          strokeWidth={2.5}
+                          strokeLinejoin="round"
+                          style={{ ...TS, paintOrder: 'stroke fill' }}
+                        >
+                          {meta}
+                        </text>
+                      )}
                     </g>
                   );
                 })}

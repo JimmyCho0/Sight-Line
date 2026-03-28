@@ -565,12 +565,15 @@ body {
   color: #1a1d24;
   border-color: #1a1a1a;
 }
+/* Dark SVG canvas — keep hover/selected strokes bright so they're visible */
 .memory-graph-wrap.memory-kg-theme .memory-node:hover .memory-node-core {
-  stroke: #0a0a0a;
-  stroke-width: 2.4;
+  stroke: #ffffff;
+  stroke-width: 2.8;
+  filter: brightness(1.15);
 }
 .memory-graph-wrap.memory-kg-theme .memory-node--selected .memory-node-core {
-  stroke: #0a0a0a !important;
+  stroke: #ffffff !important;
+  stroke-width: 3 !important;
 }
 .memory-kg-panel {
   border-top: 1px solid var(--border);

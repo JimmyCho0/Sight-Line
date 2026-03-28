@@ -30,8 +30,12 @@ yarn-debug.log*
 yarn-error.log*
 .pnpm-debug.log*
 
-# env files (can opt-in for committing if needed)
-.env*
+# Env — never commit real keys; allow .env.example templates
+.env
+.env.local
+.env.*.local
+.env.*
+!.env.example
 
 # vercel
 .vercel

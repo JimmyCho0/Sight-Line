@@ -1,316 +1,129 @@
 'use client';
 import Link from 'next/link';
-import { useRef, useState, useCallback, useEffect, useLayoutEffect } from 'react';
-import { useCamera } from '@/hooks/useCamera';
-import { useFrameCapture } from '@/hooks/useFrameCapture';
-import { useTracking } from '@/hooks/useTracking';
-import { useScanController } from '@/hooks/useScanController';
-import { useSpeechOutput } from '@/hooks/useSpeechOutput';
-import { useSpeechInput } from '@/hooks/useSpeechInput';
-import { AppState, ChatMessage, ScanResponse } from '@/lib/types';
-import {
-  AUTO_COMPLETE_CHECK_INTERVAL_MS,
-  COMPLETION_MIN_CONFIDENCE,
-  MAX_PROGRESS_SNAPSHOTS,
-  PROGRESS_SNAPSHOT_INTERVAL_MS,
-} from '@/lib/constants';
 import '@/app/globals.css';
 
-function formatTime(ts: number) {
-  return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-}
+const ACCENT = '#00f5d4';
+const BG = '#0a0a0f';
+const SURFACE = '#111118';
+const BORDER = 'rgba(255,255,255,0.08)';
+const TEXT = '#f0f0f5';
+const MUTED = '#7a7a90';
 
-function buildTaskContext(question: string, scan: ScanResponse): string {
-  return [
-    `User question: ${question}`,
-    `Object type: ${scan.object_type}`,
-    `Target part: ${scan.target_part}`,
-    `Intent: ${scan.intent}`,
-    `Guidance already given: ${scan.audio_response}`,
-  ].join('\n');
-}
+const STEPS = [
+  { num: '01', icon: '📷', title: 'ASK', color: ACCENT, desc: 'Point your camera and ask a question in plain language — no menus, no taps.' },
+  { num: '02', icon: '👁️', title: 'GUIDE', color: '#4285f4', desc: 'AI identifies the exact part and speaks the shortest possible next action.' },
+  { num: '03', icon: '✅', title: 'FINISH', color: '#7ae582', desc: 'Completion checker fires when the task looks done — no manual confirmation.' },
+  { num: '04', icon: '🧠', title: 'LEARN', color: '#a78bfa', desc: 'Quality sessions are saved to memory — next time starts smarter.' },
+];
 
-function StatusPill({ state }: { state: AppState }) {
-  const labels: Record<AppState, string> = {
-    IDLE: 'Ready',
-    ANALYZING: 'Analyzing…',
-    TRACKING: 'Tracking',
-    CHECKING: 'Checking…',
-    COMPLETE: 'Done',
-    ERROR: 'Retry',
-  };
-  const cls = state.toLowerCase();
-  const pulse = state === 'ANALYZING' || state === 'TRACKING' || state === 'CHECKING';
+function StepCard({ step }: { step: typeof STEPS[0] }) {
   return (
-    <div className={`status-pill ${cls}`}>
-      <span className={`status-dot${pulse ? ' pulse' : ''}`} />
-      {labels[state]}
+    <div className="step-card" style={{ background: SURFACE, border: `1px solid ${step.color}20`, borderRadius: 16, padding: '28px 24px', position: 'relative', overflow: 'hidden' }}>
+      <div style={{ position: 'absolute', top: 16, right: 18, fontSize: 11, fontWeight: 700, color: step.color, opacity: 0.6 }}>{step.num}</div>
+      <div style={{ fontSize: 32, marginBottom: 14 }}>{step.icon}</div>
+      <div style={{ fontSize: 14, fontWeight: 800, letterSpacing: '0.1em', color: step.color, marginBottom: 10 }}>{step.title}</div>
+      <p style={{ fontSize: 13, color: MUTED, lineHeight: 1.65, margin: 0 }}>{step.desc}</p>
     </div>
   );
 }
 
 export default function Home() {
-  const videoRef = useRef<HTMLVideoElement>(null);
-  const canvasRef = useRef<HTMLCanvasElement>(null);
-  const messageEndRef = useRef<HTMLDivElement>(null);
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
-
-  const [question, setQuestion] = useState('');
-  const [cameraError, setCameraError] = useState<string | null>(null);
-  const [listening, setListening] = useState(false);
-  const lastQuestionRef = useRef('');
-  /** Base64 JPEG from the last successful Scan — sent with completion checks for before/after. */
-  const baselineFrameRef = useRef<string | null>(null);
-  /** Frames captured ~every 5s while tracking — sent to the memory curator on completion. */
-  const progressSnapshotsRef = useRef<string[]>([]);
-  const checkBusyRef = useRef(false);
-  const runProgressCheckRef = useRef<(quiet: boolean) => Promise<void>>(async () => {});
-
-  const { appState, messages, lastResponse, scan, checkProgress, relocalize, onTrackingLost } =
-    useScanController();
-  const { speak, stopSpeaking } = useSpeechOutput();
-  const { captureFrame } = useFrameCapture(videoRef);
-
-  const relocalizeWhileTracking = useCallback(async (): Promise<ScanResponse | null> => {
-    const q = lastQuestionRef.current.trim();
-    if (!q) return null;
-    try {
-      const frame = captureFrame();
-      return await relocalize(frame, q);
-    } catch {
-      return null;
-    }
-  }, [captureFrame, relocalize]);
-
-  const tracker = useTracking(videoRef, canvasRef, onTrackingLost, relocalizeWhileTracking);
-
-  // Start camera — errors surface to the cameraError state and show in the UI
-  useCamera(videoRef, setCameraError);
-
-  // Auto-scroll chat
-  useEffect(() => {
-    messageEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages]);
-
-  const runProgressCheck = useCallback(
-    async (quiet: boolean) => {
-      if (appState !== 'TRACKING' || !lastResponse || checkBusyRef.current) return;
-      checkBusyRef.current = true;
-      try {
-        let frame: string;
-        try {
-          frame = captureFrame();
-        } catch {
-          return;
-        }
-        const ctx = buildTaskContext(lastQuestionRef.current, lastResponse);
-        const result = await checkProgress(frame, ctx, baselineFrameRef.current, {
-          quiet,
-          progressSnapshots: [...progressSnapshotsRef.current],
-        });
-        if (result?.completion_message) {
-          if (!quiet) {
-            speak(result.completion_message);
-          } else if (result.task_complete && result.confidence >= COMPLETION_MIN_CONFIDENCE) {
-            speak(result.completion_message);
-          }
-        }
-        if (result?.task_complete && result.confidence >= COMPLETION_MIN_CONFIDENCE) {
-          tracker.stop();
-        }
-      } finally {
-        checkBusyRef.current = false;
-      }
-    },
-    [appState, lastResponse, captureFrame, checkProgress, speak, tracker],
-  );
-
-  useLayoutEffect(() => {
-    runProgressCheckRef.current = runProgressCheck;
-  }, [runProgressCheck]);
-
-  useEffect(() => {
-    if (appState !== 'TRACKING' || !lastResponse || !baselineFrameRef.current) return;
-    const id = window.setInterval(() => {
-      void runProgressCheckRef.current(true);
-    }, AUTO_COMPLETE_CHECK_INTERVAL_MS);
-    return () => clearInterval(id);
-  }, [appState, lastResponse]);
-
-  useEffect(() => {
-    if (appState !== 'TRACKING' || !lastResponse) return;
-    progressSnapshotsRef.current = [];
-    const id = window.setInterval(() => {
-      try {
-        const f = captureFrame();
-        progressSnapshotsRef.current = [...progressSnapshotsRef.current, f].slice(
-          -MAX_PROGRESS_SNAPSHOTS,
-        );
-      } catch {
-        /* ignore frame errors */
-      }
-    }, PROGRESS_SNAPSHOT_INTERVAL_MS);
-    return () => clearInterval(id);
-  }, [appState, lastResponse, captureFrame]);
-
-  const handleCheckProgress = useCallback(() => {
-    void runProgressCheck(false);
-  }, [runProgressCheck]);
-
-  const handleScan = useCallback(async () => {
-    if (!question.trim() || appState === 'ANALYZING' || appState === 'CHECKING') return;
-    stopSpeaking();
-    tracker.stop();
-
-    let frame: string;
-    try {
-      frame = captureFrame();
-    } catch {
-      return;
-    }
-
-    const q = question.trim();
-    const result = await scan(frame, q);
-    if (!result) return;
-
-    lastQuestionRef.current = q;
-    baselineFrameRef.current = frame;
-    progressSnapshotsRef.current = [];
-    speak(result.audio_response);
-
-    const video = videoRef.current;
-    const canvas = canvasRef.current;
-    if (video && canvas) {
-      tracker.start(
-        result.object_bounding_box,
-        result.target_bounding_box,
-        result.target_part,
-        video,
-        canvas,
-        result.overlay_hint,
-      );
-    }
-
-    setQuestion('');
-  }, [question, appState, captureFrame, scan, speak, stopSpeaking, tracker]);
-
-  const { startListening, stopListening } = useSpeechInput((transcript) => {
-    setQuestion(transcript);
-    setListening(false);
-  });
-
-  const toggleMic = () => {
-    if (listening) { stopListening(); setListening(false); }
-    else { startListening(); setListening(true); }
-  };
-
-  const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); handleScan(); }
-  };
-
   return (
-    <main className="app-shell">
-      {/* ── Camera pane ── */}
-      <div className="camera-pane">
-        {cameraError ? (
-          <div className="camera-error">
-            <span className="camera-error-icon">📷</span>
-            <p>{cameraError}</p>
-          </div>
-        ) : (
-          <>
-            <video
-              ref={videoRef}
-              autoPlay
-              playsInline
-              muted
-              className="camera-video"
-            />
-            <canvas ref={canvasRef} className="camera-canvas" />
-          </>
-        )}
+    <main style={{ background: BG, minHeight: '100vh', color: TEXT, fontFamily: 'var(--font-inter, sans-serif)' }}>
+      <style>{`
+        @keyframes sl-glow { 0%,100%{text-shadow:0 0 24px #00f5d480} 50%{text-shadow:0 0 56px #00f5d4cc,0 0 90px #00f5d440} }
+        @keyframes float { 0%,100%{transform:translateY(0)} 50%{transform:translateY(-8px)} }
+        .sl-hero-word { animation: sl-glow 3s ease-in-out infinite; }
+        .step-card { transition: transform 0.2s ease, box-shadow 0.2s ease; }
+        .step-card:hover { transform: translateY(-4px); box-shadow: 0 12px 40px rgba(0,0,0,0.4); }
+        .cta-btn { transition: transform 0.2s ease, box-shadow 0.2s ease; }
+        .cta-btn:hover { transform: scale(1.04); box-shadow: 0 0 48px #00f5d480, 0 4px 20px rgba(0,0,0,0.4); }
+        .float-icon { animation: float 3s ease-in-out infinite; }
+        .nav-link { transition: color 0.15s ease; }
+        .nav-link:hover { color: #00f5d4; }
+      `}</style>
 
-        <StatusPill state={appState} />
-
-        <div className="scan-btn-wrap">
-          <div className="camera-actions">
-            <button
-              id="scan-button"
-              className="scan-btn"
-              onClick={handleScan}
-              disabled={
-                appState === 'ANALYZING' || appState === 'CHECKING' || !question.trim()
-              }
-            >
-              {appState === 'ANALYZING' ? (
-                <><span className="spinner" /> Analyzing</>
-              ) : (
-                <><span className="scan-icon">◎</span> Scan</>
-              )}
-            </button>
-            {appState === 'TRACKING' && (
-              <button
-                type="button"
-                className="check-progress-btn"
-                onClick={handleCheckProgress}
-                disabled={!lastResponse}
-                title="Compare current view to your scan snapshot. Also runs every 10s."
-              >
-                Check progress
-              </button>
-            )}
-          </div>
+      {/* Nav */}
+      <nav style={{ padding: '16px 40px', borderBottom: `1px solid ${BORDER}`, display: 'flex', alignItems: 'center', justifyContent: 'space-between', position: 'sticky', top: 0, background: `${BG}e8`, backdropFilter: 'blur(14px)', zIndex: 100 }}>
+        <div style={{ color: ACCENT, fontWeight: 800, fontSize: 17, display: 'flex', alignItems: 'center', gap: 10, letterSpacing: '-0.02em' }}>
+          <span style={{ filter: `drop-shadow(0 0 8px ${ACCENT})` }}>◎</span> Sight-Line
         </div>
-      </div>
-
-      {/* ── Chat panel ── */}
-      <aside className="chat-panel">
-        <div className="chat-header">
-          <span className="chat-logo">◎</span>
-          <div className="chat-header-text">
-            <div className="chat-title">Sight-Line</div>
-            <div className="chat-subtitle">Learns from completed tasks—no extra taps</div>
-          </div>
-          <Link href="/memory" className="memory-link">
-            Memory graph
+        <div style={{ display: 'flex', gap: 20, alignItems: 'center' }}>
+          <Link href="/memory" className="nav-link" style={{ fontSize: 13, color: MUTED, textDecoration: 'none', fontWeight: 600 }}>Memory</Link>
+          <Link href="/architecture" className="nav-link" style={{ fontSize: 13, color: MUTED, textDecoration: 'none', fontWeight: 600 }}>Architecture</Link>
+          <Link href="/scan" style={{ fontSize: 13, color: ACCENT, textDecoration: 'none', fontWeight: 600, padding: '8px 18px', borderRadius: 999, border: `1px solid ${ACCENT}40`, background: `${ACCENT}10` }}>
+            Open App →
           </Link>
         </div>
+      </nav>
 
-        <div className="message-list" role="log" aria-live="polite">
-          {messages.map((msg: ChatMessage) => (
-            <div key={msg.id} className={`message ${msg.role}`}>
-              <div className="message-bubble">{msg.content}</div>
-              <span className="message-time">{formatTime(msg.timestamp)}</span>
-            </div>
-          ))}
-          <div ref={messageEndRef} />
+      {/* Hero */}
+      <section style={{ padding: '100px 40px 80px', textAlign: 'center', maxWidth: 900, margin: '0 auto' }}>
+        <div className="float-icon" style={{ fontSize: 56, marginBottom: 24, filter: `drop-shadow(0 0 20px ${ACCENT}60)` }}>◎</div>
+        <h1 style={{ fontSize: 'clamp(40px, 7vw, 72px)', fontWeight: 900, letterSpacing: '-0.04em', lineHeight: 1.05, marginBottom: 28 }}>
+          Your camera becomes a{' '}
+          <span className="sl-hero-word" style={{ color: ACCENT }}>real-time coach</span>
+        </h1>
+        <p style={{ fontSize: 18, color: MUTED, maxWidth: 640, margin: '0 auto 40px', lineHeight: 1.75 }}>
+          Point at any object, ask in plain language. Sight-Line locks onto the part that matters, guides you step by step, and <strong style={{ color: TEXT }}>remembers what worked</strong> next time.
+        </p>
+        <Link
+          href="/scan"
+          className="cta-btn"
+          style={{
+            display: 'inline-flex', alignItems: 'center', gap: 12,
+            padding: '18px 42px', borderRadius: 999, background: ACCENT, color: BG,
+            fontSize: 16, fontWeight: 700, letterSpacing: '0.02em', textDecoration: 'none',
+            boxShadow: `0 0 32px ${ACCENT}60, 0 2px 12px rgba(0,0,0,0.3)`,
+          }}
+        >
+          <span style={{ fontSize: 20 }}>◎</span> Start Scanning
+        </Link>
+      </section>
+
+      {/* Steps */}
+      <section style={{ padding: '40px 40px 100px', maxWidth: 1100, margin: '0 auto' }}>
+        <div style={{ textAlign: 'center', marginBottom: 48 }}>
+          <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: '0.18em', textTransform: 'uppercase', color: ACCENT, marginBottom: 14 }}>How It Works</div>
+          <h2 style={{ fontSize: 'clamp(28px, 4vw, 40px)', fontWeight: 800, letterSpacing: '-0.03em' }}>See → Guide → Finish → Learn</h2>
         </div>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 20 }}>
+          {STEPS.map((step, i) => <StepCard key={i} step={step} />)}
+        </div>
+      </section>
 
-        <div className="chat-input-area">
-          <div className="input-row">
-            <textarea
-              ref={textareaRef}
-              id="question-input"
-              className="question-input"
-              placeholder="Ask about what you see…"
-              value={question}
-              onChange={(e) => setQuestion(e.target.value)}
-              onKeyDown={handleKeyDown}
-              rows={1}
-              aria-label="Question input"
-            />
-            <button
-              id="mic-button"
-              className={`mic-btn${listening ? ' listening' : ''}`}
-              onClick={toggleMic}
-              title={listening ? 'Stop listening' : 'Speak your question'}
-              aria-label="Voice input"
-            >
-              🎤
-            </button>
+      {/* Features */}
+      <section style={{ padding: '60px 40px 100px', background: SURFACE, borderTop: `1px solid ${BORDER}`, borderBottom: `1px solid ${BORDER}` }}>
+        <div style={{ maxWidth: 900, margin: '0 auto', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 40 }}>
+          <div>
+            <div style={{ fontSize: 28, marginBottom: 12 }}>🎯</div>
+            <h3 style={{ fontSize: 16, fontWeight: 700, marginBottom: 8, letterSpacing: '-0.01em' }}>Precision Targeting</h3>
+            <p style={{ fontSize: 13, color: MUTED, lineHeight: 1.7, margin: 0 }}>
+              Bounding boxes track the exact part you care about — even as you move. No guessing which button or clip the manual means.
+            </p>
+          </div>
+          <div>
+            <div style={{ fontSize: 28, marginBottom: 12 }}>🗣️</div>
+            <h3 style={{ fontSize: 16, fontWeight: 700, marginBottom: 8, letterSpacing: '-0.01em' }}>Voice In, Voice Out</h3>
+            <p style={{ fontSize: 13, color: MUTED, lineHeight: 1.7, margin: 0 }}>
+              Ask with your voice, get spoken guidance. Your hands stay free for the task. Natural, conversational, zero friction.
+            </p>
+          </div>
+          <div>
+            <div style={{ fontSize: 28, marginBottom: 12 }}>💾</div>
+            <h3 style={{ fontSize: 16, fontWeight: 700, marginBottom: 8, letterSpacing: '-0.01em' }}>Smart Memory</h3>
+            <p style={{ fontSize: 13, color: MUTED, lineHeight: 1.7, margin: 0 }}>
+              Quality sessions become learnings. Next time you ask about a similar object, the system starts smarter — not from scratch.
+            </p>
           </div>
         </div>
-      </aside>
+      </section>
+
+      {/* Footer */}
+      <footer style={{ padding: '40px', textAlign: 'center', color: MUTED, fontSize: 13 }}>
+        <span style={{ color: ACCENT, fontWeight: 700 }}>◎ Sight-Line</span>
+        {' '}— See · Guide · Finish · Learn · Better
+      </footer>
     </main>
   );
 }

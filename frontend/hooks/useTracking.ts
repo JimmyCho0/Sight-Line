@@ -8,7 +8,6 @@ import {
   TRACKING_LOSS_TIMEOUT_MS,
   TRACKING_LOW_SCORE_THRESHOLD,
   TRACKING_ACCEPT_SCORE,
-  TRACKING_DRIFT_MIN_SCORE,
   TRACKING_SEARCH_MARGIN_FRAC_MACRO,
   TRACKING_SEARCH_MIN_MARGIN_MACRO,
   TRACKING_SEARCH_MARGIN_FRAC_TARGET,
@@ -24,6 +23,10 @@ import {
   TRACKING_RECOVERY_MAX_SPAN_FRAC,
 } from '@/lib/constants';
 
+// Tracking settings
+const TRACKING_EMA_ALPHA = 0.35; // Smoothing factor - higher = more responsive
+const TRACKING_MAX_RELOCALIZE_FAILURES = 3;
+
 interface PixelBox {
   x: number;
   y: number;
@@ -34,8 +37,10 @@ interface PixelBox {
 interface TrackingState {
   macroBox: PixelBox;
   macroTemplate: ImageData;
+  originalMacroTemplate: ImageData; // Keep pristine copy
   targetBox: PixelBox;
   targetTemplate: ImageData;
+  originalTargetTemplate: ImageData; // Keep pristine copy
   label: string;
   overlayHint: string;
   failureStart: number | null;
@@ -50,16 +55,51 @@ interface TrackingState {
   lastCx: number;
   lastCy: number;
   lastRelocalizeAt: number;
+  lastFrameTime: number; // For frame timing
+  lastVideoTime: number; // Detect stale video frames
+  relocalizeFailures: number; // Track consecutive failures
+  templateDriftCount: number; // Track how many drifts have been applied
 }
 
+/** Compute step sizes for template matching - more aggressive for large templates, precise for small */
 function computeMatchSteps(tw: number, th: number): { step: number; tStep: number } {
   const area = tw * th;
-  if (area < 5500) return { step: 1, tStep: 1 };
-  const tStep = area > 50000 ? 8 : area > 15000 ? 4 : 2;
-  const step = area > 50000 ? 6 : area > 15000 ? 4 : 2;
-  return { step, tStep };
+  // Aggressive stepping for speed - sample every Nth pixel
+  if (area > 40000) return { step: 6, tStep: 8 };
+  if (area > 15000) return { step: 4, tStep: 5 };
+  if (area > 5000) return { step: 3, tStep: 4 };
+  return { step: 2, tStep: 3 };
 }
 
+/** Clamp a box to valid canvas bounds to prevent getImageData errors */
+function clampBox(box: PixelBox, canvasW: number, canvasH: number): PixelBox {
+  const x = Math.max(0, Math.min(canvasW - 1, Math.round(box.x)));
+  const y = Math.max(0, Math.min(canvasH - 1, Math.round(box.y)));
+  const w = Math.max(1, Math.min(canvasW - x, Math.round(box.w)));
+  const h = Math.max(1, Math.min(canvasH - y, Math.round(box.h)));
+  return { x, y, w, h };
+}
+
+/** Safe getImageData that handles edge cases */
+function safeGetImageData(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  canvasW: number,
+  canvasH: number,
+): ImageData | null {
+  const clamped = clampBox({ x, y, w, h }, canvasW, canvasH);
+  if (clamped.w < 2 || clamped.h < 2) return null;
+  try {
+    return ctx.getImageData(clamped.x, clamped.y, clamped.w, clamped.h);
+  } catch {
+    return null;
+  }
+}
+
+/** Fast SAD template matching */
 function findBestMatch(
   template: ImageData,
   framePatch: ImageData,
@@ -81,36 +121,35 @@ function findBestMatch(
   }
 
   let bestScore = -1;
-  let bestX = fallbackX;
-  let bestY = fallbackY;
+  let bestDx = 0;
+  let bestDy = 0;
+  const maxDy = patchH - th;
+  const maxDx = patchW - tw;
 
-  for (let dy = 0; dy <= patchH - th; dy += step) {
-    for (let dx = 0; dx <= patchW - tw; dx += step) {
+  for (let dy = 0; dy <= maxDy; dy += step) {
+    for (let dx = 0; dx <= maxDx; dx += step) {
       let sad = 0;
-      let pixelsChecked = 0;
-
+      let n = 0;
       for (let ty = 0; ty < th; ty += tStep) {
+        const rowOff1 = ty * tw;
+        const rowOff2 = (dy + ty) * patchW + dx;
         for (let tx = 0; tx < tw; tx += tStep) {
-          const i1 = (ty * tw + tx) * 4;
-          const i2 = ((dy + ty) * patchW + (dx + tx)) * 4;
-          sad +=
-            Math.abs(d1[i1] - d2[i2]) +
-            Math.abs(d1[i1 + 1] - d2[i2 + 1]) +
-            Math.abs(d1[i1 + 2] - d2[i2 + 2]);
-          pixelsChecked++;
+          const i1 = (rowOff1 + tx) << 2;
+          const i2 = (rowOff2 + tx) << 2;
+          sad += Math.abs(d1[i1] - d2[i2]) + Math.abs(d1[i1 + 1] - d2[i2 + 1]) + Math.abs(d1[i1 + 2] - d2[i2 + 2]);
+          n++;
         }
       }
-
-      const score = 1 - sad / (255 * 3 * pixelsChecked);
+      const score = 1 - sad / (765 * n);
       if (score > bestScore) {
         bestScore = score;
-        bestX = originX + dx;
-        bestY = originY + dy;
+        bestDx = dx;
+        bestDy = dy;
       }
     }
   }
 
-  return { score: bestScore, absX: bestX, absY: bestY };
+  return { score: bestScore, absX: originX + bestDx, absY: originY + bestDy };
 }
 
 function searchRegionForBox(
@@ -171,31 +210,13 @@ function partPriorBox(label: string, macro: PixelBox): PixelBox | null {
 
 function refineTargetSearchRegion(
   targetBox: PixelBox,
-  macroBox: PixelBox,
-  label: string,
+  _macroBox: PixelBox,
+  _label: string,
   canvasW: number,
   canvasH: number,
 ): { sx: number; sy: number; sw: number; sh: number } {
-  const pad = Math.max(10, Math.round(0.02 * Math.min(canvasW, canvasH)));
-  const targetSr = searchRegionForBox(
-    targetBox,
-    canvasW,
-    canvasH,
-    TRACKING_SEARCH_MARGIN_FRAC_TARGET,
-    TRACKING_SEARCH_MIN_MARGIN_TARGET,
-  );
-  const macroInflated = inflateBox(macroBox, pad, canvasW, canvasH);
-  let merged = intersectRegions(targetSr, pixelBoxToRegion(macroInflated));
-  if (!merged) {
-    merged = pixelBoxToRegion(macroInflated);
-  }
-  const prior = partPriorBox(label, macroBox);
-  if (prior) {
-    const priorSr = searchRegionForBox(prior, canvasW, canvasH, 0.12, 14);
-    const withPrior = intersectRegions(merged, priorSr);
-    if (withPrior) merged = withPrior;
-  }
-  return merged;
+  // Simple: just search around current target position
+  return searchRegionForBox(targetBox, canvasW, canvasH, TRACKING_SEARCH_MARGIN_FRAC_TARGET, TRACKING_SEARCH_MIN_MARGIN_TARGET);
 }
 
 /** Wider ROI: motion-biased window ∪ anchor object (no top-band-only) so a detached cap can be found nearby. */
@@ -275,6 +296,9 @@ function patchStateFromScanResponse(
   state.targetBox = { x: tpx, y: tpy, w: tpw, h: tph };
   state.macroTemplate = hCtx.getImageData(px, py, pw, ph);
   state.targetTemplate = hCtx.getImageData(tpx, tpy, tpw, tph);
+  // Also update the original templates when re-localizing
+  state.originalMacroTemplate = hCtx.getImageData(px, py, pw, ph);
+  state.originalTargetTemplate = hCtx.getImageData(tpx, tpy, tpw, tph);
   state.smoothedMacro = { ...state.macroBox };
   state.smoothedTarget = { ...state.targetBox };
   state.targetLowStreak = 0;
@@ -285,6 +309,7 @@ function patchStateFromScanResponse(
   state.velY = 0;
   state.lastCx = tpx + tpw / 2;
   state.lastCy = tpy + tph / 2;
+  state.templateDriftCount = 0; // Reset drift counter on re-localization
   const oh = (result.overlay_hint ?? '').trim();
   state.overlayHint = oh.length > 0 ? oh.slice(0, 80) : state.label;
 }
@@ -466,137 +491,143 @@ export function useTracking(
   const trackLoop = useCallback(() => {
     if (!activeRef.current || !stateRef.current) return;
 
+    const now = performance.now();
     const video = videoRef.current;
     const canvas = canvasRef.current;
     const state = stateRef.current;
 
-    if (!video || !canvas || video.readyState < 2) {
+    const scheduleNext = () => {
       rafRef.current = requestAnimationFrame(() => trackLoopRef.current());
+    };
+
+    if (!video || !canvas || video.readyState < 2) {
+      scheduleNext();
       return;
     }
 
-    const cw = canvas.width;
-    const ch = canvas.height;
-
-    if (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight) {
-      canvas.width = video.videoWidth || cw;
-      canvas.height = video.videoHeight || ch;
+    // Only resize if dimensions changed
+    const vw = video.videoWidth;
+    const vh = video.videoHeight;
+    if (canvas.width !== vw || canvas.height !== vh) {
+      canvas.width = vw;
+      canvas.height = vh;
     }
 
     const hidden = getHiddenCanvas();
-    hidden.width = canvas.width;
-    hidden.height = canvas.height;
+    if (hidden.width !== vw || hidden.height !== vh) {
+      hidden.width = vw;
+      hidden.height = vh;
+    }
     const hCtx = hidden.getContext('2d')!;
-    hCtx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    hCtx.drawImage(video, 0, 0, vw, vh);
 
-    const W = canvas.width;
-    const H = canvas.height;
+    const cW = vw;
+    const cH = vh;
 
+    // --- MACRO TRACKING ---
     const macroSr = searchRegionForBox(
       state.macroBox,
-      W,
-      H,
+      cW,
+      cH,
       TRACKING_SEARCH_MARGIN_FRAC_MACRO,
       TRACKING_SEARCH_MIN_MARGIN_MACRO,
     );
-    const macroPatch = hCtx.getImageData(macroSr.sx, macroSr.sy, macroSr.sw, macroSr.sh);
-    const macroMatch = findBestMatch(
-      state.macroTemplate,
-      macroPatch,
-      macroSr.sw,
-      macroSr.sh,
-      macroSr.sx,
-      macroSr.sy,
-      state.macroBox.x,
-      state.macroBox.y,
-    );
-    let macroScore = macroMatch.score;
-    if (macroScore >= TRACKING_ACCEPT_SCORE) {
-      state.macroBox.x = macroMatch.absX;
-      state.macroBox.y = macroMatch.absY;
-    } else {
-      macroScore = Math.min(macroScore, TRACKING_LOW_SCORE_THRESHOLD - 1e-3);
-    }
+    const macroPatch = safeGetImageData(hCtx, macroSr.sx, macroSr.sy, macroSr.sw, macroSr.sh, cW, cH);
 
-    if (macroScore > TRACKING_DRIFT_MIN_SCORE) {
-      const nd = hCtx.getImageData(
+    let macroScore = 0;
+    if (macroPatch) {
+      const macroMatch = findBestMatch(
+        state.macroTemplate,
+        macroPatch,
+        macroSr.sw,
+        macroSr.sh,
+        macroSr.sx,
+        macroSr.sy,
         state.macroBox.x,
         state.macroBox.y,
-        state.macroTemplate.width,
-        state.macroTemplate.height,
-      ).data;
-      const d1 = state.macroTemplate.data;
-      for (let i = 0; i < d1.length; i++) {
-        d1[i] = Math.round(d1[i] * 0.9 + nd[i] * 0.1);
+      );
+      macroScore = macroMatch.score;
+      if (macroScore >= TRACKING_ACCEPT_SCORE) {
+        // Clamp the new position to valid bounds
+        const newMacro = clampBox(
+          { x: macroMatch.absX, y: macroMatch.absY, w: state.macroBox.w, h: state.macroBox.h },
+          cW, cH
+        );
+        state.macroBox.x = newMacro.x;
+        state.macroBox.y = newMacro.y;
+      } else {
+        macroScore = Math.min(macroScore, TRACKING_LOW_SCORE_THRESHOLD - 1e-3);
       }
     }
 
+    // --- TARGET TRACKING ---
     const targetSr = state.recoveryMode
-      ? recoveryTargetSearchRegion(state.macroBox, state.targetBox, state.velX, state.velY, W, H)
-      : refineTargetSearchRegion(state.targetBox, state.macroBox, state.label, W, H);
-    const targetPatch = hCtx.getImageData(targetSr.sx, targetSr.sy, targetSr.sw, targetSr.sh);
-    const targetMatch = findBestMatch(
-      state.targetTemplate,
-      targetPatch,
-      targetSr.sw,
-      targetSr.sh,
-      targetSr.sx,
-      targetSr.sy,
-      state.targetBox.x,
-      state.targetBox.y,
-    );
-    const rawTargetScore = targetMatch.score;
-    const acceptTh = state.recoveryMode ? TRACKING_RECOVERY_ACCEPT_SCORE : TRACKING_ACCEPT_SCORE;
-    let targetScore = rawTargetScore;
-    if (rawTargetScore >= acceptTh) {
-      state.targetBox.x = targetMatch.absX;
-      state.targetBox.y = targetMatch.absY;
-      targetScore = rawTargetScore;
-      state.targetLowStreak = 0;
-      if (state.recoveryMode) {
-        state.recoveryGoodStreak += 1;
-        if (state.recoveryGoodStreak >= TRACKING_RECOVERY_EXIT_STREAK) {
-          state.recoveryMode = false;
-          state.recoveryEnteredAt = null;
-          state.recoveryGoodStreak = 0;
-        }
-      }
-    } else {
-      targetScore = Math.min(rawTargetScore, TRACKING_LOW_SCORE_THRESHOLD - 1e-3);
-      state.recoveryGoodStreak = 0;
-      state.targetLowStreak += 1;
-      if (!state.recoveryMode && state.targetLowStreak >= TRACKING_RECOVERY_ENTER_STREAK) {
-        state.recoveryMode = true;
-        state.recoveryEnteredAt = performance.now();
-        state.targetLowStreak = 0;
-      }
-    }
+      ? recoveryTargetSearchRegion(state.macroBox, state.targetBox, state.velX, state.velY, cW, cH)
+      : refineTargetSearchRegion(state.targetBox, state.macroBox, state.label, cW, cH);
+    const targetPatch = safeGetImageData(hCtx, targetSr.sx, targetSr.sy, targetSr.sw, targetSr.sh, cW, cH);
 
-    if (targetScore > TRACKING_DRIFT_MIN_SCORE) {
-      const nd = hCtx.getImageData(
+    const acceptTh = state.recoveryMode ? TRACKING_RECOVERY_ACCEPT_SCORE : TRACKING_ACCEPT_SCORE;
+    let targetScore = 0;
+
+    if (targetPatch) {
+      const targetMatch = findBestMatch(
+        state.targetTemplate,
+        targetPatch,
+        targetSr.sw,
+        targetSr.sh,
+        targetSr.sx,
+        targetSr.sy,
         state.targetBox.x,
         state.targetBox.y,
-        state.targetTemplate.width,
-        state.targetTemplate.height,
-      ).data;
-      const d1 = state.targetTemplate.data;
-      for (let i = 0; i < d1.length; i++) {
-        d1[i] = Math.round(d1[i] * 0.9 + nd[i] * 0.1);
+      );
+      const rawTargetScore = targetMatch.score;
+      targetScore = rawTargetScore;
+
+      if (rawTargetScore >= acceptTh) {
+        const newTarget = clampBox(
+          { x: targetMatch.absX, y: targetMatch.absY, w: state.targetBox.w, h: state.targetBox.h },
+          cW, cH
+        );
+        state.targetBox.x = newTarget.x;
+        state.targetBox.y = newTarget.y;
+        state.targetLowStreak = 0;
+
+        if (state.recoveryMode) {
+          state.recoveryGoodStreak += 1;
+          if (state.recoveryGoodStreak >= TRACKING_RECOVERY_EXIT_STREAK) {
+            state.recoveryMode = false;
+            state.recoveryEnteredAt = null;
+            state.recoveryGoodStreak = 0;
+            state.relocalizeFailures = 0; // Reset on successful recovery
+          }
+        }
+      } else {
+        targetScore = Math.min(rawTargetScore, TRACKING_LOW_SCORE_THRESHOLD - 1e-3);
+        state.recoveryGoodStreak = 0;
+        state.targetLowStreak += 1;
+        if (!state.recoveryMode && state.targetLowStreak >= TRACKING_RECOVERY_ENTER_STREAK) {
+          state.recoveryMode = true;
+          state.recoveryEnteredAt = now;
+          state.targetLowStreak = 0;
+        }
       }
     }
 
-    const emaAlpha = 0.25;
+    // --- SMOOTHING (fast, simple EMA) ---
+    const alpha = TRACKING_EMA_ALPHA;
+    const keep = 1 - alpha;
     const mb = state.smoothedMacro;
     const tb = state.smoothedTarget;
-    mb.x = mb.x * (1 - emaAlpha) + state.macroBox.x * emaAlpha;
-    mb.y = mb.y * (1 - emaAlpha) + state.macroBox.y * emaAlpha;
-    mb.w = mb.w * (1 - emaAlpha) + state.macroBox.w * emaAlpha;
-    mb.h = mb.h * (1 - emaAlpha) + state.macroBox.h * emaAlpha;
-    tb.x = tb.x * (1 - emaAlpha) + state.targetBox.x * emaAlpha;
-    tb.y = tb.y * (1 - emaAlpha) + state.targetBox.y * emaAlpha;
-    tb.w = tb.w * (1 - emaAlpha) + state.targetBox.w * emaAlpha;
-    tb.h = tb.h * (1 - emaAlpha) + state.targetBox.h * emaAlpha;
+    mb.x = mb.x * keep + state.macroBox.x * alpha;
+    mb.y = mb.y * keep + state.macroBox.y * alpha;
+    mb.w = mb.w * keep + state.macroBox.w * alpha;
+    mb.h = mb.h * keep + state.macroBox.h * alpha;
+    tb.x = tb.x * keep + state.targetBox.x * alpha;
+    tb.y = tb.y * keep + state.targetBox.y * alpha;
+    tb.w = tb.w * keep + state.targetBox.w * alpha;
+    tb.h = tb.h * keep + state.targetBox.h * alpha;
 
+    // --- VELOCITY ---
     const tcx = state.targetBox.x + state.targetBox.w / 2;
     const tcy = state.targetBox.y + state.targetBox.h / 2;
     state.velX = state.velX * 0.85 + (tcx - state.lastCx) * 0.15;
@@ -604,16 +635,18 @@ export function useTracking(
     state.lastCx = tcx;
     state.lastCy = tcy;
 
+    // --- TRACKING LOSS HANDLING ---
     const jointScore = Math.min(macroScore, targetScore);
     const lossBudget =
       state.recoveryMode || relocalizeInFlightRef.current
         ? TRACKING_LOSS_TIMEOUT_MS * 1.65
         : TRACKING_LOSS_TIMEOUT_MS;
+
     if (relocalizeInFlightRef.current) {
       state.failureStart = null;
     } else if (jointScore < TRACKING_LOW_SCORE_THRESHOLD) {
-      if (!state.failureStart) state.failureStart = performance.now();
-      if (performance.now() - state.failureStart > lossBudget) {
+      if (!state.failureStart) state.failureStart = now;
+      if (now - state.failureStart > lossBudget) {
         stopInternal();
         onTrackingLost();
         return;
@@ -622,42 +655,58 @@ export function useTracking(
       state.failureStart = null;
     }
 
-    if (
+    // --- RELOCALIZATION ---
+    const shouldRelocalize =
       relocalize &&
       state.recoveryMode &&
       state.recoveryEnteredAt != null &&
-      performance.now() - state.recoveryEnteredAt > TRACKING_RELOCALIZE_AFTER_MS &&
-      (state.lastRelocalizeAt === 0 ||
-        performance.now() - state.lastRelocalizeAt > TRACKING_RELOCALIZE_COOLDOWN_MS) &&
-      !relocalizeInFlightRef.current
-    ) {
+      now - state.recoveryEnteredAt > TRACKING_RELOCALIZE_AFTER_MS &&
+      (state.lastRelocalizeAt === 0 || now - state.lastRelocalizeAt > TRACKING_RELOCALIZE_COOLDOWN_MS) &&
+      !relocalizeInFlightRef.current &&
+      state.relocalizeFailures < TRACKING_MAX_RELOCALIZE_FAILURES;
+
+    if (shouldRelocalize) {
       relocalizeInFlightRef.current = true;
       relocalize()
         .then((result) => {
           relocalizeInFlightRef.current = false;
           const s = stateRef.current;
           if (s) s.lastRelocalizeAt = performance.now();
-          if (!result || !s || !activeRef.current) return;
+
+          if (!result || !s || !activeRef.current) {
+            // Count as failure if no result
+            if (s) s.relocalizeFailures++;
+            return;
+          }
+
           const vid = videoRef.current;
           if (!vid) return;
-          const vw = vid.videoWidth || W;
-          const vh = vid.videoHeight || H;
-          const hidden = getHiddenCanvas();
-          hidden.width = vw;
-          hidden.height = vh;
-          const ctx = hidden.getContext('2d')!;
+
+          const vw = vid.videoWidth || cW;
+          const vh = vid.videoHeight || cH;
+          const hiddenCanvas = getHiddenCanvas();
+          if (hiddenCanvas.width !== vw || hiddenCanvas.height !== vh) {
+            hiddenCanvas.width = vw;
+            hiddenCanvas.height = vh;
+          }
+          const ctx = hiddenCanvas.getContext('2d')!;
           ctx.drawImage(vid, 0, 0, vw, vh);
           patchStateFromScanResponse(s, result, vw, vh, ctx);
+          s.relocalizeFailures = 0; // Reset on success
+          s.templateDriftCount = 0; // Reset drift count after re-localization
         })
         .catch(() => {
           relocalizeInFlightRef.current = false;
           const s = stateRef.current;
-          if (s) s.lastRelocalizeAt = performance.now();
+          if (s) {
+            s.lastRelocalizeAt = performance.now();
+            s.relocalizeFailures++;
+          }
         });
     }
 
-    drawBox(tb, state.label, mb, state.overlayHint, performance.now());
-    rafRef.current = requestAnimationFrame(() => trackLoopRef.current());
+    drawBox(tb, state.label, mb, state.overlayHint, now);
+    scheduleNext();
   }, [videoRef, canvasRef, drawBox, onTrackingLost, stopInternal, relocalize]);
 
   useLayoutEffect(() => {
@@ -709,14 +758,21 @@ export function useTracking(
       const macroTemplate = hCtx.getImageData(px, py, pw, ph);
       const targetTemplate = hCtx.getImageData(tpx, tpy, tpw, tph);
 
+      // Create pristine copies for potential template reset
+      const originalMacroTemplate = hCtx.getImageData(px, py, pw, ph);
+      const originalTargetTemplate = hCtx.getImageData(tpx, tpy, tpw, tph);
+
       const oh = (overlayHint ?? '').trim();
       const hintForUi = oh.length > 0 ? oh.slice(0, 80) : label;
 
+      const now = performance.now();
       stateRef.current = {
         macroBox: { x: px, y: py, w: pw, h: ph },
         macroTemplate,
+        originalMacroTemplate,
         targetBox: { x: tpx, y: tpy, w: tpw, h: tph },
         targetTemplate,
+        originalTargetTemplate,
         label,
         overlayHint: hintForUi,
         failureStart: null,
@@ -731,6 +787,10 @@ export function useTracking(
         lastCx: tpx + tpw / 2,
         lastCy: tpy + tph / 2,
         lastRelocalizeAt: 0,
+        lastFrameTime: now,
+        lastVideoTime: 0,
+        relocalizeFailures: 0,
+        templateDriftCount: 0,
       };
 
       activeRef.current = true;
